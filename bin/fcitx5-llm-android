@@ -1,0 +1,339 @@
+#!/usr/bin/env python3
+"""Manage Android Fcitx5 LLM completion plugin APK, INT8 model deployment, log harvesting, and rollback over ADB."""
+
+from __future__ import annotations
+
+import argparse
+from datetime import datetime
+import json
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+
+
+REPO_ANDROID_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_SUBMODULE_DIR = REPO_ANDROID_ROOT.parent / "MyUbuntu/fcitx5-llm-completion"
+PHONE_FILES_ROOT = "/data/media/0/Android/data/org.fcitx.fcitx5.android/files"
+PHONE_LLM_ROOT = f"{PHONE_FILES_ROOT}/data/llm-completion"
+PHONE_RIME_ROOT = f"{PHONE_FILES_ROOT}/data/rime"
+REQUIRED_MOBILE_MODEL_FILES: tuple[str, ...] = (
+    "model_config.json",
+    "host_tables.npz",
+    "rwkv8_blocks_int8.npz",
+)
+
+
+class AndroidLlmError(RuntimeError):
+    """Raised on validation, security boundary, or ADB execution errors."""
+
+
+def validate_private_output_dir(out_dir: Path) -> Path:
+    """Enforce checklist/security-boundary.md: never pull personal typing logs into a tracked repository path."""
+    resolved = out_dir.expanduser().resolve()
+    parts = resolved.parts
+    if ".local" in parts:
+        return resolved
+    for i, part in enumerate(parts):
+        if part == "ACodeSpace" and i + 1 < len(parts) and parts[i + 1] == "push":
+            raise AndroidLlmError(
+                f"Refusing to write personal IME logs inside tracked repository tree: {resolved}. "
+                "Use MyUbuntu/fcitx5-llm-completion/.local/history/mobile or another untracked 0700 directory."
+            )
+    return resolved
+
+
+def resolve_adb_serial(explicit_serial: str | None) -> str:
+    if explicit_serial:
+        return explicit_serial
+    out = subprocess.check_output(["adb", "devices"], text=True)
+    devices: list[str] = []
+    for line in out.splitlines()[1:]:
+        parts = line.rstrip().split("\t")
+        if len(parts) >= 2 and parts[1].strip() == "device":
+            devices.append(parts[0].strip())
+    if not devices:
+        raise AndroidLlmError("No authorized ADB device connected (`adb devices` returned 0 online devices).")
+    if len(devices) > 1:
+        raise AndroidLlmError(f"Multiple ADB devices connected ({devices}); specify `-s SERIAL`.")
+    return devices[0]
+
+
+def adb_cmd(serial: str, *args: str) -> list[str]:
+    return ["adb", "-s", serial, *args]
+
+
+def run_su(serial: str, script: str) -> str:
+    res = subprocess.run(
+        adb_cmd(serial, "shell", f"su -c {shlex.quote(script)}"),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        raise AndroidLlmError(f"Remote root command failed (rc={res.returncode}): {res.stderr.strip() or res.stdout.strip()}")
+    return res.stdout
+
+
+def resolve_fcitx_uid_gid(serial: str) -> str:
+    out = run_su(serial, f"stat -c '%u:%g' {PHONE_FILES_ROOT}").strip()
+    if ":" not in out or not all(p.isdigit() for p in out.split(":", 1)):
+        raise AndroidLlmError(f"Could not determine UID:GID of {PHONE_FILES_ROOT} (got {out!r}). Is Fcitx5 Android installed?")
+    return out
+
+
+def find_jdk17_home() -> str | None:
+    env_jdk = os.environ.get("JAVA_HOME_ANDROID")
+    if env_jdk and Path(env_jdk, "bin/jlink").is_file():
+        return env_jdk
+    sdkman_root = Path.home() / ".sdkman/candidates/java"
+    if sdkman_root.is_dir():
+        for cand in sorted(sdkman_root.glob("17*"), reverse=True):
+            if (cand / "bin/jlink").is_file():
+                return str(cand)
+    for sys_cand in sorted(Path("/usr/lib/jvm").glob("*17*"), reverse=True) if Path("/usr/lib/jvm").is_dir() else []:
+        if (sys_cand / "bin/jlink").is_file():
+            return str(sys_cand)
+    return None
+
+
+def should_reset_online_state(old_cfg: dict, new_cfg: dict) -> tuple[bool, bool]:
+    if not old_cfg:
+        return False, False
+    vocab_changed = old_cfg.get("vocab_size") != new_cfg.get("vocab_size")
+    embd_changed = old_cfg.get("n_embd") != new_cfg.get("n_embd")
+    return (vocab_changed or embd_changed), vocab_changed
+
+
+def fetch_remote_model_config(serial: str) -> dict:
+    raw = run_su(
+        serial,
+        f"if [ -f {PHONE_LLM_ROOT}/models/unicode-37m-rwkv8/model_config.json ]; then "
+        f"cat {PHONE_LLM_ROOT}/models/unicode-37m-rwkv8/model_config.json; fi",
+    ).strip()
+    if not raw:
+        return {}
+    try:
+        return json.loads(raw)
+    except Exception:
+        return {}
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    serial = resolve_adb_serial(args.serial)
+    uid_gid = resolve_fcitx_uid_gid(serial)
+    cfg = fetch_remote_model_config(serial)
+    probe = run_su(
+        serial,
+        f"pid=$(pidof org.fcitx.fcitx5.android 2>/dev/null || true); "
+        f"msz=$(du -sb {PHONE_LLM_ROOT}/models/unicode-37m-rwkv8 2>/dev/null | awk '{{print $1}}'); "
+        f"psz=$(stat -c '%s' {PHONE_LLM_ROOT}/predictions.jsonl 2>/dev/null || echo 0); "
+        f"echo \"PID=$pid MODEL_BYTES=${{msz:-0}} PRED_BYTES=$psz\"",
+    ).strip()
+    pkg_ver = subprocess.run(
+        adb_cmd(serial, "shell", "dumpsys package org.fcitx.fcitx5.android.plugin.llm_completion | grep -E 'versionName|versionCode'"),
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout.strip()
+
+    print(
+        json.dumps(
+            {
+                "serial": serial,
+                "owner_uid_gid": uid_gid,
+                "plugin_package": [ln.strip() for ln in pkg_ver.splitlines() if ln.strip()],
+                "probe": probe,
+                "active_model_config": cfg,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+    return 0
+
+
+def cmd_install_apk(args: argparse.Namespace) -> int:
+    serial = resolve_adb_serial(args.serial)
+    sub_dir = Path(args.submodule_dir).expanduser().resolve()
+    if args.build:
+        jdk17 = find_jdk17_home()
+        if not jdk17:
+            raise AndroidLlmError("Android SDK 36 `jlink` requires JDK 17 (`~/.sdkman/candidates/java/17*` or `JAVA_HOME_ANDROID`).")
+        env = dict(os.environ, JAVA_HOME_ANDROID=jdk17)
+        subprocess.check_call(["make", "-C", str(sub_dir), "android-apk"], env=env)
+
+    apk_path: Path | None = Path(args.apk).expanduser().resolve() if args.apk else None
+    if apk_path is None:
+        apks = sorted((sub_dir / "dist").glob("org.fcitx.fcitx5.android.plugin.llm_completion-*.apk"))
+        if not apks:
+            raise AndroidLlmError(f"No built plugin APK found in {sub_dir / 'dist'}; pass `--build` or `--apk PATH`.")
+        apk_path = apks[-1]
+
+    subprocess.check_call(adb_cmd(serial, "install", "-r", str(apk_path)))
+    print(f"[ok] Installed {apk_path.name} onto {serial}")
+    return 0
+
+
+def cmd_deploy_model(args: argparse.Namespace) -> int:
+    serial = resolve_adb_serial(args.serial)
+    bundle_dir = Path(args.bundle_dir).expanduser().resolve()
+    for req in REQUIRED_MOBILE_MODEL_FILES:
+        if not (bundle_dir / req).is_file():
+            raise AndroidLlmError(f"Mobile bundle {bundle_dir} is missing required file `{req}`")
+
+    new_cfg = json.loads((bundle_dir / "model_config.json").read_text(encoding="utf-8"))
+    old_cfg = fetch_remote_model_config(serial)
+    reset_adapter, reset_suffix = should_reset_online_state(old_cfg, new_cfg)
+    uid_gid = resolve_fcitx_uid_gid(serial)
+
+    stage_tmp = "/data/local/tmp/llm_model_stage"
+    subprocess.check_call(adb_cmd(serial, "shell", f"rm -rf {stage_tmp} && mkdir -p {stage_tmp}"))
+    subprocess.check_call(adb_cmd(serial, "push", f"{bundle_dir}/.", f"{stage_tmp}/"))
+    subprocess.run(adb_cmd(serial, "logcat", "-c"), check=False)
+
+    rm_adapter = f"rm -f {PHONE_LLM_ROOT}/online_adapter.bin" if (reset_adapter or args.reset_online_state) else ":"
+    rm_suffix = f"rm -f {PHONE_LLM_ROOT}/online_suffix.bin" if (reset_suffix or args.reset_online_state) else ":"
+
+    swap_script = f"""
+set -e
+mkdir -p {PHONE_LLM_ROOT}/models {PHONE_LLM_ROOT}/backup-before-deploy
+rm -rf {PHONE_LLM_ROOT}/backup-before-deploy/unicode-37m-rwkv8
+if [ -d {PHONE_LLM_ROOT}/models/unicode-37m-rwkv8 ]; then
+  cp -a {PHONE_LLM_ROOT}/models/unicode-37m-rwkv8 {PHONE_LLM_ROOT}/backup-before-deploy/
+fi
+for f in online_adapter.bin online_suffix.bin; do
+  if [ -f {PHONE_LLM_ROOT}/$f ]; then
+    cp -a {PHONE_LLM_ROOT}/$f {PHONE_LLM_ROOT}/backup-before-deploy/$f
+  fi
+done
+rm -rf {PHONE_LLM_ROOT}/models/unicode-37m-rwkv8.new
+mkdir -p {PHONE_LLM_ROOT}/models/unicode-37m-rwkv8.new
+cp -f {stage_tmp}/* {PHONE_LLM_ROOT}/models/unicode-37m-rwkv8.new/
+chown -R {uid_gid} {PHONE_LLM_ROOT}/models/unicode-37m-rwkv8.new {PHONE_LLM_ROOT}/backup-before-deploy
+chmod 0700 {PHONE_LLM_ROOT} {PHONE_LLM_ROOT}/models {PHONE_LLM_ROOT}/models/unicode-37m-rwkv8.new {PHONE_LLM_ROOT}/backup-before-deploy
+chmod 0600 {PHONE_LLM_ROOT}/models/unicode-37m-rwkv8.new/*
+for p in $(pidof org.fcitx.fcitx5.android 2>/dev/null || true); do kill -9 "$p" || true; done
+{rm_adapter}
+{rm_suffix}
+rm -rf {PHONE_LLM_ROOT}/models/unicode-37m-rwkv8.old
+if [ -d {PHONE_LLM_ROOT}/models/unicode-37m-rwkv8 ]; then
+  mv {PHONE_LLM_ROOT}/models/unicode-37m-rwkv8 {PHONE_LLM_ROOT}/models/unicode-37m-rwkv8.old
+fi
+mv {PHONE_LLM_ROOT}/models/unicode-37m-rwkv8.new {PHONE_LLM_ROOT}/models/unicode-37m-rwkv8
+rm -rf {PHONE_LLM_ROOT}/models/unicode-37m-rwkv8.old {stage_tmp}
+"""
+    run_su(serial, swap_script)
+    subprocess.run(["sleep", "4"], check=False)
+    logs = subprocess.run(adb_cmd(serial, "logcat", "-d"), capture_output=True, text=True, check=False).stdout
+    ready_lines = [ln for ln in logs.splitlines() if "llmcompletion NPU engine ready" in ln]
+    print(f"[ok] Deployed {new_cfg.get('model_name', bundle_dir.name)} onto {serial} (owner={uid_gid})")
+    for ln in ready_lines[-3:]:
+        print(f"  {ln}")
+    return 0
+
+
+def cmd_pull_logs(args: argparse.Namespace) -> int:
+    out_dir = validate_private_output_dir(Path(args.out_dir))
+    serial = resolve_adb_serial(args.serial)
+    ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+    dest = out_dir / f"pull-{ts}"
+    dest.mkdir(parents=True, exist_ok=True)
+    os.chmod(out_dir, 0o700)
+    os.chmod(dest, 0o700)
+
+    stage_tmp = "/data/local/tmp/llm_pull_stage"
+    try:
+        run_su(
+            serial,
+            f"rm -rf {stage_tmp} && mkdir -p {stage_tmp}/ime {stage_tmp}/rime && "
+            f"cp -f {PHONE_LLM_ROOT}/predictions.jsonl* {stage_tmp}/ime/ 2>/dev/null || true && "
+            f"find {PHONE_RIME_ROOT} -maxdepth 3 \\( -name '*.userdb.txt' -o -name 'custom_phrase*.txt' \\) "
+            f"-exec cp -f {{}} {stage_tmp}/rime/ \\; 2>/dev/null || true && "
+            f"chmod -R a+rX {stage_tmp}",
+        )
+        subprocess.check_call(adb_cmd(serial, "pull", f"{stage_tmp}/.", str(dest)))
+    finally:
+        run_su(serial, f"rm -rf {stage_tmp}")
+
+    for item in dest.rglob("*"):
+        os.chmod(item, 0o700 if item.is_dir() else 0o600)
+    files = [p for p in dest.rglob("*") if p.is_file()]
+    total_bytes = sum(p.stat().st_size for p in files)
+    print(f"[ok] Pulled {len(files)} private mobile corpus files ({total_bytes / (1024*1024):.2f} MiB) -> {dest}")
+    return 0
+
+
+def cmd_rollback(args: argparse.Namespace) -> int:
+    serial = resolve_adb_serial(args.serial)
+    uid_gid = resolve_fcitx_uid_gid(serial)
+    rb_script = f"""
+set -e
+if [ ! -d {PHONE_LLM_ROOT}/backup-before-deploy/unicode-37m-rwkv8 ]; then
+  echo "Missing backup-before-deploy/unicode-37m-rwkv8" >&2
+  exit 2
+fi
+for p in $(pidof org.fcitx.fcitx5.android 2>/dev/null || true); do kill -9 "$p" || true; done
+rm -rf {PHONE_LLM_ROOT}/models/unicode-37m-rwkv8
+cp -a {PHONE_LLM_ROOT}/backup-before-deploy/unicode-37m-rwkv8 {PHONE_LLM_ROOT}/models/
+for f in online_adapter.bin online_suffix.bin; do
+  if [ -f {PHONE_LLM_ROOT}/backup-before-deploy/$f ]; then
+    cp -a {PHONE_LLM_ROOT}/backup-before-deploy/$f {PHONE_LLM_ROOT}/$f
+  fi
+done
+chown -R {uid_gid} {PHONE_LLM_ROOT}/models/unicode-37m-rwkv8 {PHONE_LLM_ROOT}/online_*.bin 2>/dev/null || true
+chmod 0700 {PHONE_LLM_ROOT}/models/unicode-37m-rwkv8
+chmod 0600 {PHONE_LLM_ROOT}/models/unicode-37m-rwkv8/*
+"""
+    run_su(serial, rb_script)
+    print(f"[ok] Rolled back Android model & state on {serial}")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("-s", "--serial", default=None, help="ADB device serial (auto-detected when single device online)")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("status", help="Inspect Android Fcitx5 plugin, owner UID:GID, active model, and log byte sizes")
+
+    p_apk = sub.add_parser("install-apk", help="Build (with JDK 17) and/or install Fcitx5 LLM completion plugin APK")
+    p_apk.add_argument("--build", action="store_true", help="Run `make android-apk` using auto-detected JDK 17 first")
+    p_apk.add_argument("--apk", default=None, help="Explicit path to APK file")
+    p_apk.add_argument("--submodule-dir", default=str(DEFAULT_SUBMODULE_DIR), help="Path to fcitx5-llm-completion repo")
+
+    p_dep = sub.add_parser("deploy-model", help="Atomically deploy mobile INT8 bundle with backup and UID:GID fixup")
+    p_dep.add_argument("bundle_dir", help="Path to packed mobile bundle directory")
+    p_dep.add_argument("--reset-online-state", action="store_true", help="Force-clear online_adapter.bin & online_suffix.bin")
+
+    p_pull = sub.add_parser("pull-logs", help="Harvest mobile predictions.jsonl* and Rime userdb into an untracked 0700 dir")
+    p_pull.add_argument(
+        "--out-dir",
+        default=str(DEFAULT_SUBMODULE_DIR / ".local/history/mobile"),
+        help="Local untracked destination directory (defaults to fcitx5-llm-completion/.local/history/mobile)",
+    )
+
+    sub.add_parser("rollback", help="Restore `backup-before-deploy/` model and online state on device")
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    dispatch = {
+        "status": cmd_status,
+        "install-apk": cmd_install_apk,
+        "deploy-model": cmd_deploy_model,
+        "pull-logs": cmd_pull_logs,
+        "rollback": cmd_rollback,
+    }
+    try:
+        return dispatch[args.cmd](args)
+    except AndroidLlmError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
